@@ -53,9 +53,9 @@ def stream_video(url: str = Query(...), quality: str = Query("best")):
             headers = info.get("http_headers", {})
             if not direct_url:
                 raise HTTPException(status_code=400, detail="لم يتم العثور على رابط الفيديو")
-
-        req = urllib.request.Request(direct_url, headers=headers)
-        resp = urllib.request.urlopen(req, timeout=30)
+            req = urllib.request.Request(direct_url, headers=headers)
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(ydl.cookiejar))
+            resp = opener.open(req, timeout=30)
 
         def iterfile():
             try:
