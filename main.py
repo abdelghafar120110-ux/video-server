@@ -1,6 +1,10 @@
 import html
 import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import urllib.parse
 import urllib.request
 from urllib.parse import quote, urljoin, urlparse
@@ -8,8 +12,9 @@ from urllib.parse import quote, urljoin, urlparse
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 app = FastAPI()
 app.add_middleware(
@@ -114,13 +119,17 @@ def extract_tiktok_via_tikwm(url: str, quality: str):
                 "downloadUrl": music_url,
                 "ext": "mp3",
             }
+        slideshow_video_url = None
+        if music_url:
+            slideshow_video_url = f"{SERVER_BASE}/slideshow-video?url={quote(url, safe='')}"
         return {
             "type": "photos",
             "title": title,
             "images": images,
             "audioUrl": music_url or None,
-            "downloadUrl": images[0],
-            "ext": "jpg",
+            "videoUrl": slideshow_video_url,
+            "downloadUrl": slideshow_video_url or images[0],
+            "ext": "mp4" if slideshow_video_url else "jpg",
         }
 
     if quality == "audio" and music_url:
@@ -183,6 +192,45 @@ def extract_facebook_photos_from_html(page_html: str, page_url: str):
     return title, found
 
 
+def download_to_file(url: str, dest_path: str, timeout: int = 25):
+    req = urllib.request.Request(url, headers={"User-Agent": DESKTOP_UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as f:
+        shutil.copyfileobj(resp, f)
+
+
+def get_audio_duration(audio_path: str) -> float:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return 0.0
+    try:
+        out = subprocess.check_output(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                audio_path,
+            ],
+            timeout=10,
+            text=True,
+        ).strip()
+        return max(1.0, float(out))
+    except Exception:
+        return 0.0
+
+
+@app.get("/")
+def health():
+    return {
+        "status": "ok",
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "features": ["video", "audio", "tiktok_photos", "tiktok_slideshow_mp4", "facebook_share_and_photos"],
+    }
+
+
 @app.post("/download")
 def extract_video(req: VideoReq):
     raw_url = (req.url or "").strip()
@@ -218,14 +266,12 @@ def extract_video(req: VideoReq):
                 "ext": "mp3" if req.quality == "audio" else "mp4",
             }
     except Exception as e:
-        # TikTok fallback via TikWM
         if is_tiktok(final_url) or is_tiktok(raw_url):
             try:
                 return extract_tiktok_via_tikwm(final_url, req.quality)
             except Exception:
                 pass
 
-        # Facebook photo/post fallback
         if is_facebook(final_url) or is_facebook(raw_url):
             if not page_html:
                 _, page_html = resolve_redirects(final_url, user_agent=DESKTOP_UA)
@@ -236,6 +282,7 @@ def extract_video(req: VideoReq):
                     "title": title,
                     "images": imgs,
                     "audioUrl": None,
+                    "videoUrl": None,
                     "downloadUrl": imgs[0],
                     "ext": "jpg",
                 }
@@ -245,6 +292,88 @@ def extract_video(req: VideoReq):
             )
 
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/slideshow-video")
+def build_slideshow_video(url: str = Query(...)):
+    """Stitch TikTok photo slideshow (1 or more images) + its audio into a single MP4 video."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(
+            status_code=501,
+            detail="السيرفر الحالي لا يحتوي على ffmpeg لدمج الصورة مع الصوت في فيديو MP4",
+        )
+
+    final_url = url
+    if is_tiktok(url):
+        final_url, _ = resolve_redirects(url, user_agent=MOBILE_UA)
+
+    data = extract_tiktok_via_tikwm(final_url, "best")
+    images = data.get("images") or []
+    audio_url = data.get("audioUrl")
+    if not images or not audio_url:
+        raise HTTPException(status_code=400, detail="لم يتم العثور على صور وصوت للدمج")
+
+    tmpdir = tempfile.mkdtemp(prefix="ttslide_")
+    out_mp4 = os.path.join(tmpdir, "tiktok_slideshow.mp4")
+    audio_path = os.path.join(tmpdir, "audio.mp3")
+
+    try:
+        download_to_file(audio_url, audio_path)
+        img_paths = []
+        for idx, img_url in enumerate(images[:15]):
+            ip = os.path.join(tmpdir, f"img_{idx:02d}.jpg")
+            download_to_file(img_url, ip)
+            img_paths.append(ip)
+
+        # Ensure even dimensions + mobile-friendly 720p H.264/AAC MP4
+        vf = "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p"
+
+        if len(img_paths) == 1:
+            cmd = [
+                ffmpeg, "-y",
+                "-loop", "1",
+                "-i", img_paths[0],
+                "-i", audio_path,
+                "-vf", vf,
+                "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "26",
+                "-c:a", "aac", "-b:a", "128k",
+                "-shortest",
+                "-movflags", "+faststart",
+                out_mp4,
+            ]
+        else:
+            total_dur = get_audio_duration(audio_path)
+            per_img = max(2.0, (total_dur / len(img_paths)) if total_dur > 0 else 3.0)
+            list_path = os.path.join(tmpdir, "list.txt")
+            with open(list_path, "w", encoding="utf-8") as lf:
+                for ip in img_paths:
+                    lf.write(f"file '{ip}'\n")
+                    lf.write(f"duration {per_img:.2f}\n")
+                lf.write(f"file '{img_paths[-1]}'\n")
+            cmd = [
+                ffmpeg, "-y",
+                "-f", "concat", "-safe", "0", "-i", list_path,
+                "-i", audio_path,
+                "-vf", vf,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                "-c:a", "aac", "-b:a", "128k",
+                "-shortest",
+                "-movflags", "+faststart",
+                out_mp4,
+            ]
+
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=55)
+
+        return FileResponse(
+            out_mp4,
+            media_type="video/mp4",
+            filename="tiktok_video.mp4",
+            background=BackgroundTask(lambda: shutil.rmtree(tmpdir, ignore_errors=True)),
+        )
+    except Exception as e:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"تعذر دمج الصورة والصوت في فيديو: {e}")
 
 
 @app.get("/proxy-image")
