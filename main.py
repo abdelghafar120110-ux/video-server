@@ -198,35 +198,50 @@ def download_to_file(url: str, dest_path: str, timeout: int = 25):
         shutil.copyfileobj(resp, f)
 
 
-def get_audio_duration(audio_path: str) -> float:
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return 0.0
+def find_ffmpeg() -> str:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
     try:
-        out = subprocess.check_output(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                audio_path,
-            ],
-            timeout=10,
-            text=True,
-        ).strip()
-        return max(1.0, float(out))
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
-        return 0.0
+        return ""
+
+
+def get_audio_duration(audio_path: str, ffmpeg_exe: str = "") -> float:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            out = subprocess.check_output(
+                [
+                    ffprobe, "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    audio_path,
+                ],
+                timeout=10, text=True,
+            ).strip()
+            return max(1.0, float(out))
+        except Exception:
+            pass
+    if ffmpeg_exe:
+        try:
+            proc = subprocess.run([ffmpeg_exe, "-i", audio_path], capture_output=True, text=True, timeout=10)
+            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+            if m:
+                h, mn, s = float(m.group(1)), float(m.group(2)), float(m.group(3))
+                return max(1.0, h * 3600 + mn * 60 + s)
+        except Exception:
+            pass
+    return 0.0
 
 
 @app.get("/")
 def health():
     return {
         "status": "ok",
-        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffmpeg": bool(find_ffmpeg()),
         "features": ["video", "audio", "tiktok_photos", "tiktok_slideshow_mp4", "facebook_share_and_photos"],
     }
 
@@ -297,7 +312,7 @@ def extract_video(req: VideoReq):
 @app.get("/slideshow-video")
 def build_slideshow_video(url: str = Query(...)):
     """Stitch TikTok photo slideshow (1 or more images) + its audio into a single MP4 video."""
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise HTTPException(
             status_code=501,
@@ -343,7 +358,7 @@ def build_slideshow_video(url: str = Query(...)):
                 out_mp4,
             ]
         else:
-            total_dur = get_audio_duration(audio_path)
+            total_dur = get_audio_duration(audio_path, ffmpeg)
             per_img = max(2.0, (total_dur / len(img_paths)) if total_dur > 0 else 3.0)
             list_path = os.path.join(tmpdir, "list.txt")
             with open(list_path, "w", encoding="utf-8") as lf:
