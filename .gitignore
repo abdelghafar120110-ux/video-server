@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+*.log
+.DS_Store
+
+# Flutter / Android generated build outputs
+android_app/.dart_tool/
+android_app/.flutter-plugins
+android_app/.flutter-plugins-dependencies
+android_app/.packages
+android_app/build/
+android_app/android/.gradle/
+android_app/android/local.properties
+android_app/android/app/debug/
+android_app/android/app/profile/
+android_app/android/app/release/
+*.apk
+*.aab

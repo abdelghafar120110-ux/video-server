@@ -1,0 +1,10 @@
+.git
+.gitignore
+android_app
+__pycache__
+*.pyc
+.venv
+venv
+*.apk
+*.aab
+README.md

@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: video-server
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: YTDLP_COOKIES_B64
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
